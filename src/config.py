@@ -138,5 +138,5 @@ class SystemConfig:
     rl: RlParams = field(default_factory=RlParams)
     signal_slots_ist: tuple[str, ...] = ("09:45", "12:45", "15:30")
     pre_cas_slot_ist: str = "15:10"
-    post_market_ist: str = "16:05"
+    post_market_ist: str = "19:30"
     pre_market_ist: str = "09:05"

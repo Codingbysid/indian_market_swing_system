@@ -65,7 +65,62 @@ def _dry_run_mode() -> bool:
 
 
 def _bucket_name() -> str | None:
-    return os.getenv("BUCKET_NAME") or None
+    from src.aws.state import resolve_bucket
+
+    name = resolve_bucket()
+    return name or None
+
+
+def _s3_client_or_none():
+    if _dry_run_mode():
+        return None
+    try:
+        import boto3
+
+        return boto3.client("s3")
+    except Exception:
+        return None
+
+
+def _state_from_paper(paper: dict[str, Any], fallback: dict[str, Any]) -> dict[str, Any]:
+    """Map shadow paper book → engine portfolio state for HardCap / exits / alerts."""
+    holdings: list[dict[str, Any]] = []
+    for p in paper.get("positions") or []:
+        avg = float(p.get("avg_entry_price", 0.0) or 0.0)
+        peak = float(p.get("peak_price", avg) or avg)
+        holdings.append(
+            {
+                "symbol": str(p.get("symbol", "")).strip().upper(),
+                "qty": int(p.get("qty", 0) or 0),
+                "avg_cost": avg,
+                "high_watermark": peak,
+                "stop": float(p.get("stop_price", round(peak * 0.88, 2)) or 0.0),
+                "sector": p.get("sector", "UNKNOWN"),
+                "entry_date": p.get("entry_date"),
+            }
+        )
+    week_id = str(paper.get("week_id") or "")
+    iso_week: int | None = None
+    if "-W" in week_id:
+        try:
+            iso_week = int(week_id.rsplit("-W", 1)[-1])
+        except ValueError:
+            iso_week = None
+    sectors = [str(s) for s in (paper.get("weekly_sectors_entered") or [])]
+    merged = dict(fallback)
+    merged.update(
+        {
+            "cash": float(paper.get("cash", fallback.get("cash", 0.0))),
+            "holdings": holdings,
+            "weekly_entries_count": int(paper.get("weekly_entries_count", 0) or 0),
+            "weekly_entries_iso_week": iso_week,
+            "weekly_sector_entries": {s: 1 for s in sectors},
+            "paper_initial_capital": float(
+                paper.get("initial_capital", fallback.get("paper_initial_capital", 500000.0))
+            ),
+        }
+    )
+    return merged
 
 
 def _s3_get_json(key: str) -> dict[str, Any] | None:
@@ -353,7 +408,15 @@ def score_universe_candidates(
 
 def run_pre_market() -> PreMarketResult:
     """09:05 IST slot. Pre-market connectivity, portfolio health, and HMM regime verification."""
-    state, _ = load_portfolio_state()
+    bucket = _bucket_name()
+    s3 = _s3_client_or_none()
+    state, _ = load_portfolio_state(s3_client=s3, bucket=bucket)
+    if os.getenv("PAPER_AUTO_EXECUTE", "true").lower() in ("true", "1", "yes"):
+        try:
+            paper_state, _ = load_paper_state(s3_client=s3, bucket=bucket)
+            state = _state_from_paper(paper_state, state)
+        except Exception as exc:
+            logger.warning("Pre-market paper state load skipped: %s", exc)
     universe = get_universe()
     regime, p_bull, p_side, p_bear, nifty_prev = evaluate_regime()
     univ_count = len(universe.get("symbols", []))
@@ -384,7 +447,17 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
 
     SHADOW / ALERT-ONLY MODE: Emits Buy, Sell, and Hold alerts; places zero broker orders.
     """
-    state, etag = load_portfolio_state()
+    bucket = _bucket_name()
+    s3 = _s3_client_or_none()
+    state, etag = load_portfolio_state(s3_client=s3, bucket=bucket)
+    # Shadow paper book is the source of truth for open risk + weekly HardCap.
+    if os.getenv("PAPER_AUTO_EXECUTE", "true").lower() in ("true", "1", "yes"):
+        try:
+            paper_seed, _ = load_paper_state(s3_client=s3, bucket=bucket)
+            state = _state_from_paper(paper_seed, state)
+        except Exception as exc:
+            logger.warning("Signal paper seed skipped: %s", exc)
+
     regime, p_bull, p_side, p_bear, _ = evaluate_regime()
     universe = get_universe()
     sector_map = universe.get("sector_map", {})
@@ -393,7 +466,9 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
 
     holdings = list(state.get("holdings", []))
     held_syms = [str(h["symbol"]).strip().upper() for h in holdings]
-    quote_symbols = sorted(set(held_syms) | set(universe.get("symbols") or []))
+    # Quote only holdings + top candidates later; cap fan-out to avoid Yahoo 429s.
+    watch = list(universe.get("symbols") or [])[:40]
+    quote_symbols = sorted(set(held_syms) | set(watch))
     if _dry_run_mode() or os.getenv("QUOTE_MODE", "").lower() == "eod":
         # Dry-run / offline: use EOD closes only, but surface the stale banner so the
         # alert path remains visible in Docker slot verification.
@@ -413,7 +488,7 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
         if sym not in price_by_sym:
             price_by_sym[sym] = float(live_prices.get(sym) or eod_prices.get(sym) or 0.0)
 
-    cash = float(state.get("cash", 100000.0))
+    cash = float(state.get("cash", state.get("paper_initial_capital", 100000.0)))
 
     signals: list[SignalItem] = []
     buys: list[dict[str, Any]] = []
@@ -616,18 +691,9 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
     paper_summary = None
     if os.getenv("PAPER_AUTO_EXECUTE", "true").lower() in ("true", "1", "yes"):
         try:
-            from src.config import S3Paths
-
-            bucket_name = os.getenv("BUCKET_NAME", S3Paths().default_bucket)
-            s3_client = None
+            bucket_name = bucket or _bucket_name()
+            s3_client = s3
             dry = _dry_run_mode()
-            if not dry:
-                try:
-                    import boto3
-
-                    s3_client = boto3.client("s3")
-                except Exception:
-                    s3_client = None
 
             paper_state, paper_etag = load_paper_state(s3_client=s3_client, bucket=bucket_name)
 
@@ -672,9 +738,109 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
             # 4. Save updated paper state
             save_paper_state(s3_client, bucket_name, paper_state, etag=paper_etag, dry_run=dry)
 
-            # 5. Compute summary for notification
+            # 5. Mirror paper book into portfolio state for later slots / pre-market
+            state = _state_from_paper(paper_state, state)
+            if s3_client is not None and bucket_name and not dry:
+                try:
+                    write_state(s3_client, bucket_name, "v2/state/latest.json", state, etag)
+                except Exception as exc:
+                    logger.warning("Portfolio mirror persist skipped: %s", exc)
+
+            # Alerts must match the paper book (not speculative HardCap candidates)
+            buys = []
+            for t in executed_buys:
+                px = float(t.get("fill_price", t.get("price", 0.0)) or 0.0)
+                buys.append(
+                    {
+                        "symbol": t["symbol"],
+                        "action": "BUY",
+                        "qty": int(t.get("qty", 0)),
+                        "price": px,
+                        "entry_price": px,
+                        "stop": round(px * 0.88, 2) if px else 0.0,
+                        "stop_loss": round(px * 0.88, 2) if px else 0.0,
+                        "rank": int(t.get("v3_rank", 0) or 0),
+                        "v3_rank": int(t.get("v3_rank", 0) or 0),
+                        "sector": t.get("sector", "UNKNOWN"),
+                        "debit": float(t.get("gross_notional", 0.0) or 0.0),
+                        "score": float(t.get("score", 0.0) or 0.0),
+                        "execution_note": "SHADOW_PAPER: filled",
+                    }
+                )
+            sells = []
+            for t in executed_sells:
+                px = float(t.get("fill_price", t.get("price", 0.0)) or 0.0)
+                sells.append(
+                    {
+                        "symbol": t["symbol"],
+                        "qty": int(t.get("qty", 0)),
+                        "price": px,
+                        "ltp": px,
+                        "avg_cost": float(t.get("avg_entry_price", 0.0) or 0.0),
+                        "pnl_pct": float(t.get("realized_pnl_bps", 0.0) or 0.0) / 100.0,
+                        "trigger": t.get("trigger_reason", t.get("trigger", "paper_exit")),
+                        "reason": f"Paper exit: {t.get('trigger_reason', t.get('trigger', 'exit'))}",
+                    }
+                )
+            # Rebuild HOLD cards from remaining paper positions
+            holds = []
+            for p in paper_state.get("positions") or []:
+                sym = str(p.get("symbol", "")).strip().upper()
+                ltp = float(price_by_sym.get(sym) or live_prices.get(sym) or p.get("avg_entry_price", 0.0))
+                holds.append(
+                    {
+                        "symbol": sym,
+                        "qty": int(p.get("qty", 0)),
+                        "avg_cost": float(p.get("avg_entry_price", 0.0)),
+                        "price": ltp,
+                        "high_watermark": float(p.get("peak_price", p.get("avg_entry_price", 0.0))),
+                        "stop": float(p.get("stop_price", 0.0)),
+                        "v3_rank": int(rank_by_sym.get(sym, p.get("entry_v3_rank", 999)) or 999),
+                        "sector": p.get("sector", "UNKNOWN"),
+                        "reason": "Paper holding",
+                    }
+                )
+            signals = [
+                *[
+                    {
+                        "symbol": b["symbol"],
+                        "action": "BUY",
+                        "confidence": float(b.get("score", 0.0) or 0.0),
+                        "target_weight": 0.10,
+                        "regime_state": regime,
+                        "reason": "paper_fill",
+                    }
+                    for b in buys
+                ],
+                *[
+                    {
+                        "symbol": s["symbol"],
+                        "action": "SELL",
+                        "confidence": 1.0,
+                        "target_weight": 0.0,
+                        "regime_state": regime,
+                        "reason": s.get("trigger", "paper_exit"),
+                    }
+                    for s in sells
+                ],
+                *[
+                    {
+                        "symbol": h["symbol"],
+                        "action": "HOLD",
+                        "confidence": 0.5,
+                        "target_weight": 0.10,
+                        "regime_state": regime,
+                        "reason": "paper_holding",
+                    }
+                    for h in holds
+                ],
+            ]
+
+            # 6. Compute summary for notification
             new_trades = executed_sells + executed_buys
             paper_summary = compute_paper_summary(paper_state, price_by_sym, today_trades=new_trades)
+            cash = float(paper_state.get("cash", cash))
+            total_equity = float(paper_summary.get("total_equity", total_equity))
         except Exception as exc:
             logger.error("Paper portfolio execution error: %s", exc)
 
@@ -689,7 +855,7 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
         "SELL": sells,
         "HOLD": holds,
         "limits": {
-            "cash": float(state.get("cash", 100000.0)),
+            "cash": float(cash),
             "total_equity": round(total_equity, 2),
             "max_open_positions": max_portfolio_positions,
         },
@@ -705,12 +871,12 @@ def run_signal_engine(slot_name: str) -> dict[str, Any]:
 
 
 def run_post_market() -> PostMarketResult:
-    """16:05 IST slot. Post-market ingestion, regime update, and S3 state persistence."""
+    """19:30 IST slot. Post-market ingestion, regime update, and S3 state persistence."""
     from src.aws.eod_pipeline import run_eod_pipeline
 
     from src.config import S3Paths
 
-    bucket = os.getenv("BUCKET_NAME", S3Paths().default_bucket)
+    bucket = _bucket_name() or S3Paths().default_bucket
     dry = _dry_run_mode()
     eod = run_eod_pipeline(dry_run=dry, model_dir=get_model_dir())
     clear_artifact_caches()  # pick up freshly written latest_features on next call
@@ -719,12 +885,17 @@ def run_post_market() -> PostMarketResult:
     # Attempt S3 persistence of latest portfolio state if possible
     try:
         if not dry:
-            import boto3
-
-            s3 = boto3.client("s3")
-            state, etag = load_portfolio_state(s3_client=s3, bucket=bucket)
-            write_state(s3, bucket, "v2/state/latest.json", state, etag)
-            logger.info("Persisted portfolio state to S3.")
+            s3 = _s3_client_or_none()
+            if s3 is not None:
+                state, etag = load_portfolio_state(s3_client=s3, bucket=bucket)
+                if os.getenv("PAPER_AUTO_EXECUTE", "true").lower() in ("true", "1", "yes"):
+                    try:
+                        paper_state, _ = load_paper_state(s3_client=s3, bucket=bucket)
+                        state = _state_from_paper(paper_state, state)
+                    except Exception as paper_exc:
+                        logger.warning("Post-market paper mirror skipped: %s", paper_exc)
+                write_state(s3, bucket, "v2/state/latest.json", state, etag)
+                logger.info("Persisted portfolio state to S3.")
     except Exception as exc:
         logger.warning("Post-market S3 sync skipped or local mode: %s", exc)
 

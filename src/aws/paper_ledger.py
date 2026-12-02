@@ -138,13 +138,19 @@ def _local_paper_dir() -> Path:
     return out
 
 
+def _paper_bucket(bucket: str | None = None) -> str:
+    from src.aws.state import resolve_bucket
+
+    return resolve_bucket(bucket)
+
+
 def load_paper_state(
     s3_client: Any = None,
     bucket: str | None = None,
     key: str = PAPER_STATE_KEY,
 ) -> tuple[dict[str, Any], str | None]:
     """Load paper portfolio state from S3 with local fallback or auto-init."""
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     if s3_client is not None:
         try:
             obj = s3_client.get_object(Bucket=bucket_name, Key=key)
@@ -198,7 +204,7 @@ def save_paper_state(
     if dry_run or s3_client is None:
         return {"status": "LOCAL_SAVED" if not dry_run else "DRY_RUN"}
 
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     kwargs: dict[str, Any] = {
         "Bucket": bucket_name,
         "Key": key,
@@ -237,7 +243,7 @@ def append_paper_trade(
     if dry_run or s3_client is None:
         return
 
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     try:
         existing = ""
         try:
@@ -277,7 +283,7 @@ def append_paper_daily_nav(
     if dry_run or s3_client is None:
         return
 
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     try:
         existing = ""
         try:
@@ -302,7 +308,7 @@ def read_paper_trades(
     key: str = PAPER_TRADES_KEY,
 ) -> list[dict[str, Any]]:
     """Read all trades from S3 or local journal."""
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     content = ""
     if s3_client is not None:
         try:
@@ -333,7 +339,7 @@ def read_paper_daily_nav(
     key: str = PAPER_DAILY_NAV_KEY,
 ) -> list[dict[str, Any]]:
     """Read all daily NAV rows from S3 or local snapshot file."""
-    bucket_name = bucket or os.getenv("BUCKET_NAME", "indian-swing-bot-data-2026")
+    bucket_name = _paper_bucket(bucket)
     content = ""
     if s3_client is not None:
         try:

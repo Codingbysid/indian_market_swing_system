@@ -43,7 +43,7 @@ SLOT_ALIASES = {
 
 args = [a for a in sys.argv[1:] if a]
 job_type = "PRE_MARKET"
-slot_name = "09:45_IST"
+slot_name = "09:05_IST"
 force = False
 dry_run = False
 
@@ -71,6 +71,15 @@ elif job_type == "SCRAPER":
     job_type = "PRE_MARKET"
 elif job_type == "EOD":
     job_type = "POST_MARKET"
+
+# Default slot_name by job when caller did not pass --slot
+if "--slot" not in args and "-s" not in args:
+    if job_type == "PRE_MARKET":
+        slot_name = "09:05_IST"
+    elif job_type == "POST_MARKET":
+        slot_name = "16:05_IST"
+    elif job_type == "SIGNAL_RUN" and slot_name == "09:05_IST":
+        slot_name = "09:45_IST"
 
 payload: dict = {"job_type": job_type, "slot_name": slot_name}
 if force:

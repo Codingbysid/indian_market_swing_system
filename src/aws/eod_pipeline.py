@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+import csv
+import io
 import json
 import logging
 import os
 import tempfile
+import time
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -15,8 +18,9 @@ import numpy as np
 import pandas as pd
 import requests
 
+from src.aws.calendar_nse import is_trading_day, now_ist
 from src.data.incremental_s3 import append_daily_rows
-from src.data.ingest_nse import fetch_and_cache_bhavcopy, parse_bhavcopy_zip
+from src.data.ingest_nse import HEADERS as NSE_HEADERS, fetch_and_cache_bhavcopy, parse_bhavcopy_zip
 from src.models.gbdt_ranker import FEATURE_COLS, engineer_cross_sectional_features
 from src.models.hmm_regime import (
     RegimeConfig,
@@ -126,26 +130,107 @@ def _is_quarter_end(day: date) -> bool:
     return day.month in (3, 6, 9, 12) and (day + timedelta(days=1)).month != day.month
 
 
-def fetch_yahoo_close(symbol: str, timeout: float = 8.0) -> float | None:
-    url = f"https://query1.finance.yahoo.com/v8/finance/chart/{symbol}"
+def fetch_nse_indices_close(
+    day: date, timeout: float = 15.0
+) -> tuple[float | None, float | None]:
+    """Fetch official NSE EOD closes for Nifty 50 and India VIX from NSE Indices Bhavcopy CSV."""
+    url = f"https://nsearchives.nseindia.com/content/indices/ind_close_all_{day.strftime('%d%m%Y')}.csv"
     try:
-        resp = requests.get(
-            url,
-            headers=YAHOO_HEADERS,
-            timeout=timeout,
-            params={"range": "5d", "interval": "1d"},
-        )
-        resp.raise_for_status()
-        result = (resp.json().get("chart") or {}).get("result") or []
-        if not result:
-            return None
-        closes = (result[0].get("indicators") or {}).get("quote", [{}])[0].get("close") or []
-        for px in reversed(closes):
-            if px is not None and float(px) > 0:
-                return float(px)
+        resp = requests.get(url, headers=NSE_HEADERS, timeout=timeout)
+        if resp.status_code != 200:
+            return None, None
+        reader = csv.DictReader(io.StringIO(resp.text))
+        nifty_close: float | None = None
+        india_vix: float | None = None
+        for raw_row in reader:
+            row = {str(k).strip(): str(v).strip() for k, v in raw_row.items() if k is not None}
+            date_str = row.get("Index Date", "")
+            try:
+                row_day = datetime.strptime(date_str, "%d-%m-%Y").date()
+            except ValueError:
+                continue
+            if row_day != day:
+                continue
+            name = row.get("Index Name", "").lower()
+            close_raw = row.get("Closing Index Value", "")
+            try:
+                val = float(close_raw)
+            except (TypeError, ValueError):
+                continue
+            if val <= 0:
+                continue
+            if name == "nifty 50":
+                nifty_close = val
+            elif name == "india vix":
+                india_vix = val
+        return nifty_close, india_vix
     except Exception as exc:
-        logger.warning("Yahoo close miss %s: %s", symbol, exc)
+        logger.warning("NSE indices CSV miss %s: %s", day.isoformat(), exc)
+        return None, None
+
+
+def fetch_yahoo_close(symbol: str, timeout: float = 8.0) -> float | None:
+    """Fetch latest valid close from Yahoo Finance with host rotation on 429/errors."""
+    for host in ("query1.finance.yahoo.com", "query2.finance.yahoo.com"):
+        url = f"https://{host}/v8/finance/chart/{symbol}"
+        try:
+            resp = requests.get(
+                url,
+                headers=YAHOO_HEADERS,
+                timeout=timeout,
+                params={"range": "5d", "interval": "1d"},
+            )
+            if resp.status_code == 429:
+                logger.warning("Yahoo close 429 on %s for %s; trying next host.", host, symbol)
+                time.sleep(0.5)
+                continue
+            resp.raise_for_status()
+            result = (resp.json().get("chart") or {}).get("result") or []
+            if not result:
+                continue
+            closes = (result[0].get("indicators") or {}).get("quote", [{}])[0].get("close") or []
+            for px in reversed(closes):
+                if px is not None and float(px) > 0:
+                    return float(px)
+        except requests.RequestException as exc:
+            logger.warning("Yahoo close miss %s (%s): %s", symbol, host, exc)
+            time.sleep(0.5)
+        except Exception as exc:
+            logger.warning("Yahoo close parse miss %s (%s): %s", symbol, host, exc)
     return None
+
+
+def fetch_nse_live_indices(timeout: float = 10.0) -> tuple[float | None, float | None]:
+    """Final live-only fallback via NSE allIndices endpoint with cookie warmup."""
+    headers = {
+        "User-Agent": NSE_HEADERS["User-Agent"],
+        "Accept": "application/json, text/plain, */*",
+        "Referer": "https://www.nseindia.com/",
+    }
+    try:
+        session = requests.Session()
+        session.get("https://www.nseindia.com", headers=headers, timeout=timeout)
+        resp = session.get("https://www.nseindia.com/api/allIndices", headers=headers, timeout=timeout)
+        resp.raise_for_status()
+        data = resp.json().get("data") or []
+        nifty_close: float | None = None
+        india_vix: float | None = None
+        for item in data:
+            idx = str(item.get("index") or "").strip().upper()
+            try:
+                val = float(item.get("last"))
+            except (TypeError, ValueError):
+                continue
+            if val <= 0:
+                continue
+            if idx == "NIFTY 50":
+                nifty_close = val
+            elif idx == "INDIA VIX":
+                india_vix = val
+        return nifty_close, india_vix
+    except Exception as exc:
+        logger.warning("NSE live indices fallback miss: %s", exc)
+        return None, None
 
 
 def ingest_today_bhavcopy(day: date | None = None) -> tuple[int, Path | None]:
@@ -170,20 +255,41 @@ def ingest_today_bhavcopy(day: date | None = None) -> tuple[int, Path | None]:
     return len(parsed), out
 
 
-def update_macro_tail(macro_path: Path | None = None, *, skip_network: bool = False) -> pd.DataFrame:
-    """Append today's Nifty 50 + India VIX closes onto the macro parquet (S3-backed)."""
+def update_macro_tail(
+    macro_path: Path | None = None,
+    *,
+    skip_network: bool = False,
+    day: date | None = None,
+) -> pd.DataFrame:
+    """Append target session's Nifty 50 + India VIX closes onto the macro parquet (S3-backed)."""
     path = macro_path or _ensure_clean_file("nifty_vix_10y.parquet", "v2/clean/nifty_vix_10y.parquet")
     macro = pd.read_parquet(path)
     macro["date"] = pd.to_datetime(macro["date"])
     if skip_network:
         return macro
-    nifty = fetch_yahoo_close("^NSEI")
-    vix = fetch_yahoo_close("^INDIAVIX")
-    today = pd.Timestamp(date.today())
+    target_day = day or now_ist().date()
+    nifty, vix = fetch_nse_indices_close(target_day)
+    if target_day == now_ist().date():
+        if nifty is None:
+            nifty = fetch_yahoo_close("^NSEI")
+        if vix is None:
+            vix = fetch_yahoo_close("^INDIAVIX")
+        if nifty is None or vix is None:
+            live_nifty, live_vix = fetch_nse_live_indices()
+            if nifty is None:
+                nifty = live_nifty
+            if vix is None:
+                vix = live_vix
     if nifty is None:
         return macro
-    row = {"date": today, "nifty_close": nifty, "india_vix": vix if vix is not None else np.nan}
-    macro = macro[macro["date"].dt.normalize() != today.normalize()]
+    today_ts = pd.Timestamp(target_day)
+    existing_row = macro[macro["date"].dt.normalize() == today_ts.normalize()]
+    if vix is None and not existing_row.empty:
+        existing_vix = existing_row["india_vix"].iloc[-1]
+        if pd.notna(existing_vix):
+            vix = float(existing_vix)
+    row = {"date": today_ts, "nifty_close": nifty, "india_vix": vix if vix is not None else np.nan}
+    macro = macro[macro["date"].dt.normalize() != today_ts.normalize()]
     macro = pd.concat([macro, pd.DataFrame([row])], ignore_index=True)
     macro = macro.sort_values("date").drop_duplicates("date", keep="last")
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -245,11 +351,12 @@ def build_latest_features_payload(
     ohlcv: pd.DataFrame | None = None,
     sectors: pd.DataFrame | None = None,
     macro: pd.DataFrame | None = None,
+    as_of: date | None = None,
 ) -> dict[str, Any]:
     """Build Tail V3 feature vectors for the active Top-150 watchlist."""
     symbols = list(universe.get("symbols") or [])
     sector_map = dict(universe.get("sector_map") or {})
-    as_of = date.today()
+    as_of = as_of or now_ist().date()
     if ohlcv is None:
         ohlcv = _load_ohlcv_lookback(as_of, lookback_days=420)
     if sectors is None:
@@ -364,8 +471,8 @@ def run_eod_pipeline(
     model_dir: Path | None = None,
     day: date | None = None,
 ) -> dict[str, Any]:
-    """Execute the 16:05 IST EOD refresh. Skips S3 writes when dry_run=True."""
-    day = day or date.today()
+    """Execute the 19:30 IST EOD refresh. Skips S3 writes when dry_run=True."""
+    day = day or now_ist().date()
     model_dir = model_dir or (ROOT / "v2" / "models" / "latest")
     notes: list[str] = []
     rows = 0
@@ -375,13 +482,42 @@ def run_eod_pipeline(
         rows = 0
     else:
         try:
-            rows, part = ingest_today_bhavcopy(day)
-            notes.append(f"bhavcopy_rows={rows}" + (f" path={part}" if part else ""))
+            recent_days: list[date] = []
+            cursor = day
+            for _ in range(14):
+                if is_trading_day(cursor):
+                    recent_days.append(cursor)
+                    if len(recent_days) == 3:
+                        break
+                cursor -= timedelta(days=1)
+            recent_days.reverse()
+
+            part_path = _ensure_year_partition(day.year)
+            part_max: date | None = None
+            if part_path.exists() and part_path.stat().st_size > 0:
+                existing_dates = pd.to_datetime(
+                    pd.read_parquet(part_path, columns=["date"])["date"], errors="coerce"
+                ).dropna()
+                if not existing_dates.empty:
+                    part_max = existing_dates.max().date()
+
+            target_days = [
+                d for d in recent_days if (part_max is None or d > part_max or d == day)
+            ]
+            last_part: Path | None = None
+            for d in target_days:
+                d_rows, d_part = ingest_today_bhavcopy(d)
+                rows += d_rows
+                if d_part is not None:
+                    last_part = d_part
+                if d != day and d_rows > 0:
+                    notes.append(f"backfilled_bhavcopy={d.isoformat()}:{d_rows}")
+            notes.append(f"bhavcopy_rows={rows}" + (f" path={last_part}" if last_part else ""))
         except Exception as exc:
             notes.append(f"bhavcopy_skip: {exc}")
 
     try:
-        macro = update_macro_tail(skip_network=dry_run)
+        macro = update_macro_tail(skip_network=dry_run, day=day)
         notes.append(f"macro_rows={len(macro)}")
     except Exception as exc:
         notes.append(f"macro_skip: {exc}")
@@ -465,7 +601,9 @@ def run_eod_pipeline(
             )
             notes.append("features_relabeled_dry_run")
         else:
-            payload = build_latest_features_payload(universe=universe, regime_info=regime_info, macro=macro)
+            payload = build_latest_features_payload(
+                universe=universe, regime_info=regime_info, macro=macro, as_of=day
+            )
             notes.append(f"features_symbols={len(payload.get('features') or {})}")
             feats_path.write_text(json.dumps(payload, indent=2, default=str))
         features_uri = str(feats_path)

@@ -172,18 +172,40 @@ def write_state(client: Any, bucket: str, key: str, state: dict, etag: str | Non
         raise
 
 
+def resolve_bucket(bucket: str | None = None) -> str:
+    """Resolve the quant data bucket (env → config default)."""
+    from src.config import S3Paths
+
+    return (
+        bucket
+        or os.getenv("BUCKET_NAME")
+        or os.getenv("QUANT_BUCKET")
+        or S3Paths().default_bucket
+    )
+
+
 def load_portfolio_state(
     s3_client: Any = None,
     bucket: str | None = None,
     key: str = "v2/state/latest.json",
 ) -> tuple[dict[str, Any], str | None]:
     """Load portfolio state from S3 with local fallback when S3 is unavailable."""
-    from src.config import S3Paths
-
-    bucket_name = bucket or os.getenv("BUCKET_NAME", S3Paths().default_bucket)
-    if s3_client is not None:
+    bucket_name = resolve_bucket(bucket)
+    client = s3_client
+    if client is None and not (
+        os.getenv("ENGINE_DRY_RUN", "").lower() in {"1", "true", "yes"}
+        or os.getenv("AWS_ENGINE_DRY_RUN", "").lower() in {"1", "true", "yes"}
+    ):
         try:
-            return read_state(s3_client, bucket_name, key)
+            import boto3
+
+            client = boto3.client("s3")
+        except Exception:
+            client = None
+
+    if client is not None:
+        try:
+            return read_state(client, bucket_name, key)
         except Exception as exc:
             print(f"[State] Note: could not load s3://{bucket_name}/{key} ({exc}); trying legacy/local.")
 
@@ -206,6 +228,9 @@ def load_portfolio_state(
         "closed_trades": [],
         "status": "PORTFOLIO_CONFIRMED",
         "updated": datetime.now(timezone.utc).isoformat(),
+        "weekly_entries_count": 0,
+        "weekly_entries_iso_week": None,
+        "weekly_sector_entries": {},
     }
     return default_state, None
 

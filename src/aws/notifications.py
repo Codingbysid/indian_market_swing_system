@@ -350,49 +350,50 @@ def send_push_and_email(
     to_addr = os.getenv("ALERT_TO_EMAIL") or from_addr
 
     if from_addr and to_addr and not from_addr.startswith("YOUR_"):
-        # Try SES first if region/credentials available
+        app_pw = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "")
+        prefer_gmail = bool(app_pw and from_addr.endswith("@gmail.com"))
         ses_sent = False
-        try:
-            region = os.getenv("AWS_DEFAULT_REGION", "ap-south-1")
-            ses = boto3.client("ses", region_name=region)
-            ses.send_email(
-                Source=from_addr,
-                Destination={"ToAddresses": [to_addr]},
-                Message={
-                    "Subject": {"Data": email_subject, "Charset": "UTF-8"},
-                    "Body": {
-                        "Text": {"Data": message_body, "Charset": "UTF-8"},
-                        "Html": {"Data": email_html(email_subject, message_body), "Charset": "UTF-8"},
-                    },
-                },
-            )
-            email_status = "sent_ses"
-            ses_sent = True
-            print(f"[SES] email delivered to {to_addr}")
-        except Exception as ses_exc:
-            # Fall back to Gmail SMTP if configured
-            pass
 
-        if not ses_sent:
-            app_pw = os.getenv("GMAIL_APP_PASSWORD", "").replace(" ", "")
-            if app_pw and from_addr.endswith("@gmail.com"):
-                try:
-                    msg = MIMEMultipart("alternative")
-                    msg.attach(MIMEText(message_body, "plain", "utf-8"))
-                    msg.attach(MIMEText(email_html(email_subject, message_body), "html", "utf-8"))
-                    msg["Subject"] = email_subject
-                    msg["From"] = from_addr
-                    msg["To"] = to_addr
-                    with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
-                        server.login(from_addr, app_pw)
-                        server.send_message(msg)
-                    email_status = "sent_smtp"
-                    print(f"[SMTP] email delivered to {to_addr}")
-                except Exception as smtp_exc:
-                    email_status = f"failed: {smtp_exc}"
-                    print(f"[SMTP] email failed: {smtp_exc}")
-            else:
-                if email_status == "skipped":
-                    email_status = "no_credentials"
+        # Day-1 path: Gmail SMTP when configured (no SES identities in ap-south-1).
+        if prefer_gmail:
+            try:
+                msg = MIMEMultipart("alternative")
+                msg.attach(MIMEText(message_body, "plain", "utf-8"))
+                msg.attach(MIMEText(email_html(email_subject, message_body), "html", "utf-8"))
+                msg["Subject"] = email_subject
+                msg["From"] = from_addr
+                msg["To"] = to_addr
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=20) as server:
+                    server.login(from_addr, app_pw)
+                    server.send_message(msg)
+                email_status = "sent_smtp"
+                print(f"[SMTP] email delivered to {to_addr}")
+            except Exception as smtp_exc:
+                email_status = f"failed: {smtp_exc}"
+                print(f"[SMTP] email failed: {smtp_exc}")
+        else:
+            try:
+                region = os.getenv("AWS_DEFAULT_REGION") or os.getenv("AWS_REGION") or "ap-south-1"
+                ses = boto3.client("ses", region_name=region)
+                ses.send_email(
+                    Source=from_addr,
+                    Destination={"ToAddresses": [to_addr]},
+                    Message={
+                        "Subject": {"Data": email_subject, "Charset": "UTF-8"},
+                        "Body": {
+                            "Text": {"Data": message_body, "Charset": "UTF-8"},
+                            "Html": {"Data": email_html(email_subject, message_body), "Charset": "UTF-8"},
+                        },
+                    },
+                )
+                email_status = "sent_ses"
+                ses_sent = True
+                print(f"[SES] email delivered to {to_addr}")
+            except Exception as ses_exc:
+                print(f"[SES] email failed: {ses_exc}")
+                email_status = f"failed: {ses_exc}"
+
+            if not ses_sent and email_status.startswith("failed"):
+                email_status = "no_credentials"
 
     return {"ntfy": "sent" if ntfy_ok else "failed", "email": email_status}

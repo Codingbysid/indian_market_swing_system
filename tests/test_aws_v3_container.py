@@ -183,7 +183,7 @@ def test_aws_lambda_handler_all_slots():
         {"job_type": "SIGNAL_RUN", "slot_name": "09:45_IST", "dry_run": True, "ignore_holiday": True},
         {"job_type": "SIGNAL_RUN", "slot_name": "12:45_IST", "dry_run": True, "ignore_holiday": True},
         {"job_type": "SIGNAL_RUN", "slot_name": "15:10_IST", "dry_run": True, "ignore_holiday": True},
-        {"job_type": "POST_MARKET", "slot_name": "16:05_IST", "dry_run": True, "ignore_holiday": True},
+        {"job_type": "POST_MARKET", "slot_name": "19:30_IST", "dry_run": True, "ignore_holiday": True},
     ]
 
     for event in slots:
@@ -264,3 +264,87 @@ def test_notification_delivery_mocked(monkeypatch):
     assert result["email"] == "sent_smtp"
     assert mock_post.call_count == 1
     assert mock_smtp.call_count == 1
+
+
+def test_fetch_nse_indices_close_parsing_and_date_guard(monkeypatch):
+    """NSE Indices CSV parser extracts Nifty 50 & India VIX and rejects stale dates."""
+    from datetime import date
+    from unittest.mock import MagicMock
+
+    import src.aws.eod_pipeline as eod
+
+    csv_ok = (
+        "Index Name,Index Date,Open Index Value,High Index Value,Low Index Value,"
+        "Closing Index Value,Points Change,Change(%)\n"
+        "Nifty 50,01-12-2026,26032.95,26077.15,25864.35,25893.25,-257.3,-.98\n"
+        "India VIX,01-12-2026,16.155,16.205,15.0375,15.77,-0.38,-2.37\n"
+    )
+    resp = MagicMock(status_code=200, text=csv_ok)
+    monkeypatch.setattr(eod.requests, "get", lambda *a, **kw: resp)
+
+    nifty, vix = eod.fetch_nse_indices_close(date(2026, 12, 1))
+    assert nifty == 25893.25
+    assert vix == 15.77
+
+    # Mismatched internal Index Date must be rejected
+    stale_nifty, stale_vix = eod.fetch_nse_indices_close(date(2026, 12, 2))
+    assert stale_nifty is None
+    assert stale_vix is None
+
+
+def test_fetch_yahoo_close_429_host_rotation(monkeypatch):
+    """HTTP 429 on query1 rotates to query2 without crashing."""
+    from unittest.mock import MagicMock
+
+    import src.aws.eod_pipeline as eod
+
+    monkeypatch.setattr(eod.time, "sleep", lambda _s: None)
+    calls: list[str] = []
+
+    def fake_get(url, **_kw):
+        calls.append(url)
+        if "query1.finance.yahoo.com" in url:
+            r = MagicMock(status_code=429)
+            return r
+        r = MagicMock(status_code=200)
+        r.raise_for_status = MagicMock()
+        r.json.return_value = {
+            "chart": {"result": [{"indicators": {"quote": [{"close": [25800.0, 25893.25]}]}}]}
+        }
+        return r
+
+    monkeypatch.setattr(eod.requests, "get", fake_get)
+    px = eod.fetch_yahoo_close("^NSEI")
+    assert px == 25893.25
+    assert len(calls) == 2
+    assert "query1.finance.yahoo.com" in calls[0]
+    assert "query2.finance.yahoo.com" in calls[1]
+
+
+def test_update_macro_tail_prefers_nse_csv_over_yahoo_429(tmp_path, monkeypatch):
+    """update_macro_tail uses NSE Indices CSV first even when Yahoo 429s."""
+    from datetime import date
+    import pandas as pd
+
+    import src.aws.eod_pipeline as eod
+
+    macro_file = tmp_path / "nifty_vix_10y.parquet"
+    pd.DataFrame(
+        [{"date": pd.Timestamp("2026-11-30"), "nifty_close": 26150.55, "india_vix": 16.16}]
+    ).to_parquet(macro_file, index=False)
+
+    monkeypatch.setattr(eod, "fetch_nse_indices_close", lambda d: (25893.25, 15.77))
+    monkeypatch.setattr(
+        eod,
+        "fetch_yahoo_close",
+        lambda _sym: (_ for _ in ()).throw(AssertionError("Yahoo should not be called")),
+    )
+    monkeypatch.setattr(eod, "_s3_upload", lambda *_a, **_kw: "s3://mock/macro.parquet")
+
+    out = eod.update_macro_tail(macro_path=macro_file, day=date(2026, 12, 1))
+    assert len(out) == 2
+    last = out.iloc[-1]
+    assert pd.Timestamp(last["date"]).strftime("%Y-%m-%d") == "2026-12-01"
+    assert float(last["nifty_close"]) == 25893.25
+    assert float(last["india_vix"]) == 15.77
+

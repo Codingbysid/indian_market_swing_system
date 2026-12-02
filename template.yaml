@@ -26,6 +26,12 @@ Parameters:
     Description: >
       Slot 3 signal time in IST. Default 15:10 IST executes before the 15:15-15:30 IST
       F&O Closing Auction Session; use cron(30 15 ? * MON-FRI *) for EOD signals.
+  PostMarketCronExpression:
+    Type: String
+    Default: "cron(30 19 ? * MON-FRI *)"
+    Description: >
+      Post-market EOD ingestion & HMM refresh time in IST. Default 19:30 IST runs
+      after NSE publishes daily UDiFF CM Bhavcopy and Indices CSV (typically 18:00-19:15 IST).
 
 Globals:
   Function:
@@ -125,12 +131,12 @@ Resources:
         PostMarket1605:
           Type: ScheduleV2
           Properties:
-            Name: nse-quant-1605-post-market
-            ScheduleExpression: "cron(5 16 ? * MON-FRI *)"
+            Name: nse-quant-1930-post-market
+            ScheduleExpression: !Ref PostMarketCronExpression
             ScheduleExpressionTimezone: Asia/Kolkata
             FlexibleTimeWindow:
               Mode: "OFF"
-            Input: '{"job_type": "POST_MARKET", "slot_name": "16:05_IST", "dry_run": false}'
+            Input: '{"job_type": "POST_MARKET", "slot_name": "19:30_IST", "dry_run": false}'
     Metadata:
       Dockerfile: Dockerfile
       DockerContext: .
